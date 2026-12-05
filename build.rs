@@ -19,6 +19,7 @@ const TARGET_CONTRACTS: &[&str] = &[
     "GetUniswapV3PoolSlot0BatchRequest",
     "GetUniswapV3PoolTickBitmapBatchRequest",
     "GetUniswapV3PoolTickDataBatchRequest",
+    "GetSlipstreamPoolTickDataBatchRequest",
     "GetMoeV22PairsBatchRequest",
     "GetMoeV22PoolDataBatchRequest",
     "GetMoeV22PoolBinDataBatchRequest",

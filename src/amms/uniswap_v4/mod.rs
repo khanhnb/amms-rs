@@ -15,7 +15,10 @@
 //! LilRouter contracts unwrap / wrap around the hop.
 //!
 //! Hooks: pools with a hook are skipped at discovery (a hook can change the swap result, take
-//! fees or revert). Only `hooks == address(0)` pools are supported.
+//! fees or revert). Only `hooks == address(0)` pools are supported, plus pools whose hook is in
+//! `UniswapV4Factory::allowed_hooks` (e.g. Ink AegisHook). An allowed hook keeps its dynamic fee
+//! flag (`0x800000`) in `UniswapV4Pool::fee`; the real fee must be read from the hook / pool state
+//! (`UniswapV4Pool::is_dynamic_fee`).
 //!
 //! PoolManager event:
 //! `Initialize(bytes32 indexed id, address indexed currency0, address indexed currency1,
@@ -102,6 +105,11 @@ pub struct UniswapV4Pool {
 }
 
 impl UniswapV4Pool {
+    /// true when the pool fee is set by its hook (`LPFeeLibrary.DYNAMIC_FEE_FLAG`).
+    pub fn is_dynamic_fee(&self) -> bool {
+        self.fee & DYNAMIC_FEE_FLAG != 0
+    }
+
     /// Synthetic pool address for a `PoolId`.
     pub fn address_from_id(id: B256) -> Address {
         Address::from_word(id)
@@ -232,6 +240,9 @@ pub struct UniswapV4Factory {
     pub amm_type: AMMType,
     pub swap_type: SwapType,
     pub flash_type: FlashType,
+    /// Hooks whose pools are kept at discovery (hooked pools are skipped otherwise).
+    #[serde(default)]
+    pub allowed_hooks: Vec<Address>,
 }
 
 impl UniswapV4Factory {
@@ -252,15 +263,24 @@ impl UniswapV4Factory {
             amm_type,
             swap_type,
             flash_type,
+            allowed_hooks: vec![],
         }
     }
 
+    /// Keep pools whose hook is in `hooks` (including their dynamic fee flag) at discovery.
+    pub fn with_allowed_hooks(mut self, hooks: Vec<Address>) -> Self {
+        self.allowed_hooks = hooks;
+        self
+    }
+
     /// Pool from an `Initialize` log, or `None` for pools the bot cannot trade (hooks, dynamic
-    /// fee, or both currencies mapping to the same token, e.g. ETH / WETH).
+    /// fee, or both currencies mapping to the same token, e.g. ETH / WETH). A pool whose hook is
+    /// in `allowed_hooks` is kept, with its dynamic fee flag unchanged.
     pub fn pool_from_log(&self, log: &Log) -> Result<Option<UniswapV4Pool>, AMMError> {
         let event = IPoolManager::Initialize::decode_log(&log.inner)?;
         let fee: u32 = event.fee.to();
-        if event.hooks != Address::ZERO || fee & DYNAMIC_FEE_FLAG != 0 {
+        let plain = event.hooks == Address::ZERO && fee & DYNAMIC_FEE_FLAG == 0;
+        if !plain && !self.allowed_hooks.contains(&event.hooks) {
             return Ok(None);
         }
         let native0 = event.currency0 == Address::ZERO;
@@ -341,6 +361,7 @@ impl UniswapV4Factory {
             target = "amms::uniswap_v4::discover",
             pools = pools.len(),
             skipped,
+            allowed_hooks = self.allowed_hooks.len(),
             "Discovered V4 pools (hooked / dynamic fee pools skipped)"
         );
         Ok(pools)
@@ -581,5 +602,142 @@ mod tests {
         let a = UniswapV4Pool::compute_id(WETH, USDC, 3000, 60, Address::ZERO);
         let b = UniswapV4Pool::compute_id(WETH, USDC, 3000, -60, Address::ZERO);
         assert_ne!(a, b);
+    }
+
+    const AEGIS_HOOK: Address = address!("e449e013004db4a5681e9622ca10c5ba0ea610cc");
+    /// Blocks around the Initialize of Ink pool 0x5697efeb… (first block with state: 57,711,470).
+    const INK_AEGIS_INIT_FROM: u64 = 57_711_460;
+    const INK_AEGIS_INIT_TO: u64 = 57_711_480;
+
+    #[test]
+    fn allowed_hook_pool_is_kept_with_dynamic_fee() {
+        let log = init_log(WETH, USDC, DYNAMIC_FEE_FLAG, 1, AEGIS_HOOK);
+        // empty allowlist: skipped, as before
+        assert!(factory().pool_from_log(&log).unwrap().is_none());
+        // hook in the allowlist: kept, fee flag and hook untouched
+        let f = factory().with_allowed_hooks(vec![AEGIS_HOOK]);
+        let p = f.pool_from_log(&log).unwrap().expect("allowed hook pool");
+        assert_eq!(p.fee, DYNAMIC_FEE_FLAG);
+        assert!(p.is_dynamic_fee());
+        assert_eq!(p.hooks, AEGIS_HOOK);
+        assert_eq!(p.tick_spacing, 1);
+        assert_eq!(
+            p.pool_id,
+            UniswapV4Pool::compute_id(WETH, USDC, DYNAMIC_FEE_FLAG, 1, AEGIS_HOOK)
+        );
+        // an allowed hook with a static fee is kept too
+        let static_fee = init_log(WETH, USDC, 500, 10, AEGIS_HOOK);
+        let p = f.pool_from_log(&static_fee).unwrap().expect("allowed hook");
+        assert!(!p.is_dynamic_fee());
+    }
+
+    #[test]
+    fn other_hooks_are_still_skipped_with_an_allowlist() {
+        let f = factory().with_allowed_hooks(vec![AEGIS_HOOK]);
+        let other = address!("00000000000000000000000000000000000000ff");
+        assert!(f
+            .pool_from_log(&init_log(WETH, USDC, DYNAMIC_FEE_FLAG, 1, other))
+            .unwrap()
+            .is_none());
+        assert!(f
+            .pool_from_log(&init_log(WETH, USDC, 500, 10, other))
+            .unwrap()
+            .is_none());
+        // dynamic fee without a hook is still skipped (zero address is not on the allowlist)
+        assert!(f
+            .pool_from_log(&init_log(WETH, USDC, DYNAMIC_FEE_FLAG, 1, Address::ZERO))
+            .unwrap()
+            .is_none());
+        // plain pools are unaffected by the allowlist
+        assert!(f
+            .pool_from_log(&init_log(WETH, USDC, 500, 10, Address::ZERO))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn factory_without_allowed_hooks_still_deserializes() {
+        let json = serde_json::to_value(factory()).unwrap();
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("allowed_hooks");
+        let parsed: UniswapV4Factory = serde_json::from_value(old).unwrap();
+        assert!(parsed.allowed_hooks.is_empty());
+        assert_eq!(parsed, factory());
+        // and the field round-trips
+        let with = factory().with_allowed_hooks(vec![AEGIS_HOOK]);
+        let back: UniswapV4Factory =
+            serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back.allowed_hooks, vec![AEGIS_HOOK]);
+    }
+
+    /// Needs `INK_RPC`: `INK_RPC=... cargo test -- --ignored v4_hook_allowlist`. Returns early
+    /// when it is unset.
+    #[tokio::test]
+    #[ignore]
+    async fn v4_hook_allowlist_discovers_aegis_pool_on_ink() -> eyre::Result<()> {
+        use alloy::{
+            providers::ProviderBuilder,
+            rpc::client::ClientBuilder,
+            transports::layers::{RetryBackoffLayer, ThrottleLayer},
+        };
+        let Ok(url) = std::env::var("INK_RPC") else {
+            eprintln!("INK_RPC not set, skipping");
+            return Ok(());
+        };
+        let client = ClientBuilder::default()
+            .layer(ThrottleLayer::new(50))
+            .layer(RetryBackoffLayer::new(5, 200, 330))
+            .http(url.parse()?);
+        let provider = ProviderBuilder::new().connect_client(client);
+        let ink_pool_manager = address!("360e68faccca8ca495c1b759fd9eee466db9fb32");
+        let ink_weth = address!("4200000000000000000000000000000000000006");
+        let aegis_pool_id =
+            b256!("5697efeb250053d9ed30169545c9ac3807c4641cfcce25112709a552351b5ed3");
+        // block range that contains the Initialize of the pool above
+        let (from, to) = (INK_AEGIS_INIT_FROM, INK_AEGIS_INIT_TO);
+        let make = |hooks: Vec<Address>| {
+            UniswapV4Factory::new(
+                ink_pool_manager,
+                from,
+                1000,
+                ink_weth,
+                AMMType::UniswapV4,
+                SwapType::V4,
+                FlashType::Normal,
+            )
+            .with_allowed_hooks(hooks)
+        };
+        let has_pool = |pools: &[AMM]| {
+            pools
+                .iter()
+                .any(|p| matches!(p, AMM::UniswapV4Pool(p) if p.pool_id == aegis_pool_id))
+        };
+        let without = make(vec![])
+            .get_all_pools(BlockId::from(to), provider.clone(), None)
+            .await?;
+        assert!(
+            !has_pool(&without),
+            "pool must be skipped without allowlist"
+        );
+        let with = make(vec![AEGIS_HOOK])
+            .get_all_pools(BlockId::from(to), provider, None)
+            .await?;
+        let pool = with
+            .iter()
+            .find_map(|p| match p {
+                AMM::UniswapV4Pool(p) if p.pool_id == aegis_pool_id => Some(p),
+                _ => None,
+            })
+            .expect("Aegis pool discovered with the allowlist");
+        assert_eq!(pool.hooks, AEGIS_HOOK);
+        assert_eq!(pool.fee, DYNAMIC_FEE_FLAG);
+        assert!(pool.is_dynamic_fee());
+        assert_eq!(pool.tick_spacing, 1);
+        assert_eq!(pool.token_a.address, ink_weth);
+        assert_eq!(
+            pool.token_b.address,
+            address!("73e0c0d45e048d25fc26fa3159b0aa04bfa4db98")
+        );
+        Ok(())
     }
 }

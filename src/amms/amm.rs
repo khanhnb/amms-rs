@@ -52,6 +52,8 @@ pub enum AMMType {
     AlgebraIntegralSlot3 = 24,
     UniswapV4 = 25,
     MantleswapV2 = 26,
+    // Velodrome / Aerodrome Slipstream (CL) pools; Ink. Pool struct = UniswapV3Pool.
+    VeloSlipstream = 27,
     #[default]
     NotSupported = 100,
 }

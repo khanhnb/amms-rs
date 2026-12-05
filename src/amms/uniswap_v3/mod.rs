@@ -24,7 +24,6 @@ use alloy::{
 };
 use futures::{stream::FuturesUnordered, StreamExt};
 use indicatif::ProgressBar;
-use itertools::Itertools;
 use rayon::iter::{IntoParallelRefIterator, ParallelDrainRange, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,7 +34,7 @@ use std::{
     str::FromStr,
 };
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 use uniswap_v3_math::error::UniswapV3MathError;
 use uniswap_v3_math::tick_math::{MAX_SQRT_RATIO, MAX_TICK, MIN_SQRT_RATIO, MIN_TICK};
 use GetUniswapV3PoolTickDataBatchRequest::TickDataInfo;
@@ -56,6 +55,17 @@ sol! {
         );
     }
 
+    // Velodrome / Aerodrome Slipstream CLFactory: the pool is keyed by tickSpacing, no fee
+    #[allow(missing_docs)]
+    #[derive(Debug)]
+    contract ICLFactory {
+        event PoolCreated(
+            address indexed token0,
+            address indexed token1,
+            int24 indexed tickSpacing,
+            address pool
+        );
+    }
     #[derive(Debug, PartialEq, Eq)]
     #[sol(rpc)]
     contract IUniswapV3PoolEvents {
@@ -123,6 +133,15 @@ sol! {
     #[derive(Debug)]
     GetUniswapV3PoolTickDataBatchRequest,
     "src/amms/abi/GetUniswapV3PoolTickDataBatchRequest.json"
+}
+
+// Same input / output as GetUniswapV3PoolTickDataBatchRequest, but decodes the 10 word
+// Slipstream `ticks(int24)` layout (only used for `AMMType::VeloSlipstream` pools).
+sol! {
+    #[sol(rpc)]
+    #[derive(Debug)]
+    GetSlipstreamPoolTickDataBatchRequest,
+    "src/amms/abi/GetSlipstreamPoolTickDataBatchRequest.json"
 }
 
 #[derive(Error, Debug)]
@@ -903,6 +922,7 @@ impl UniswapV3Factory {
         N: Network,
         P: Provider<N> + Clone,
     {
+        UniswapV3Factory::sync_fee(&mut pools, block_number, provider.clone()).await;
         UniswapV3Factory::sync_slot_0(&mut pools, block_number, provider.clone(), pb).await?;
         UniswapV3Factory::sync_token_decimals(&mut pools, provider.clone(), pb).await?;
 
@@ -920,6 +940,69 @@ impl UniswapV3Factory {
         UniswapV3Factory::sync_tick_data(&mut pools, block_number, provider.clone(), pb).await?;
 
         Ok(pools)
+    }
+
+    /// Reads `fee()` of every `VeloSlipstream` pool (the creation event has no fee) at
+    /// `block_number`, at most `SYNC_FEE_CONCURRENCY` requests at a time. A pool whose `fee()`
+    /// call fails is dropped (warn), the other pools are not affected. Other pool types are
+    /// left untouched.
+    async fn sync_fee<N, P>(pools: &mut Vec<AMM>, block_number: BlockId, provider: P)
+    where
+        N: Network,
+        P: Provider<N> + Clone,
+    {
+        const SYNC_FEE_CONCURRENCY: usize = 32;
+        let targets = pools
+            .iter()
+            .filter_map(|pool| match pool {
+                AMM::UniswapV3Pool(p) if p.amm_type == AMMType::VeloSlipstream => Some(p.address),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return;
+        }
+        let results = futures::stream::iter(targets)
+            .map(|address| {
+                let provider = provider.clone();
+                async move {
+                    let fee = IUniswapV3Pool::new(address, provider)
+                        .fee()
+                        .block(block_number)
+                        .call()
+                        .await;
+                    (address, fee)
+                }
+            })
+            .buffer_unordered(SYNC_FEE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        let mut fees = HashMap::new();
+        for (address, fee) in results {
+            match fee {
+                Ok(fee) => {
+                    fees.insert(address, fee.to::<u32>());
+                }
+                Err(e) => warn!(
+                    target = "amms::uniswap_v3::sync",
+                    ?address,
+                    error = %e,
+                    "Slipstream fee() failed, dropping pool"
+                ),
+            }
+        }
+        pools.retain_mut(|pool| match pool {
+            AMM::UniswapV3Pool(p) if p.amm_type == AMMType::VeloSlipstream => {
+                match fees.get(&p.address) {
+                    Some(fee) => {
+                        p.fee = *fee;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => true,
+        });
     }
 
     async fn sync_token_decimals<N, P>(
@@ -1142,7 +1225,11 @@ impl UniswapV3Factory {
 
                     // Only return pools with non-empty initialized ticks
                     if !initialized_ticks.is_empty() {
-                        Some((uniswap_v3_pool.address, initialized_ticks))
+                        Some((
+                            uniswap_v3_pool.address,
+                            uniswap_v3_pool.amm_type == AMMType::VeloSlipstream,
+                            initialized_ticks,
+                        ))
                     } else {
                         None
                     }
@@ -1150,7 +1237,7 @@ impl UniswapV3Factory {
                     None
                 }
             })
-            .collect::<Vec<(Address, Vec<Signed<24, 1>>)>>();
+            .collect::<Vec<(Address, bool, Vec<Signed<24, 1>>)>>();
         pb.iter().for_each(|f| {
             f.reset();
             f.set_message("Sync tick data AMM");
@@ -1158,55 +1245,46 @@ impl UniswapV3Factory {
         });
 
         let mut futures: FuturesUnordered<BoxFuture<'_, _>> = FuturesUnordered::new();
-        let max_ticks = 60;
-        let mut group_ticks = 0;
-        let mut group = vec![];
-
-        for (pool_address, mut ticks) in pool_ticks {
-            while !ticks.is_empty() {
-                let remaining_ticks = max_ticks - group_ticks;
-                let selected_ticks = ticks.drain(0..remaining_ticks.min(ticks.len()));
-                group_ticks += selected_ticks.len();
-
-                group.push(GetUniswapV3PoolTickDataBatchRequest::TickDataInfo {
-                    pool: pool_address,
-                    ticks: selected_ticks.collect(),
-                });
-
-                if group_ticks >= max_ticks {
-                    let provider = provider.clone();
-                    let calldata = std::mem::take(&mut group);
-
-                    group_ticks = 0;
-                    group.clear();
-
-                    futures.push(Box::pin(async move {
-                        Ok::<(Vec<TickDataInfo>, Bytes), AMMError>((
-                            calldata.clone(),
-                            GetUniswapV3PoolTickDataBatchRequest::deploy_builder(
-                                provider, calldata,
-                            )
-                            .call_raw()
-                            .block(block_number)
-                            .await?,
-                        ))
-                    }));
-                }
-            }
-        }
-
-        if !group.is_empty() {
+        // Slipstream pools use their own contract (different `ticks(int24)` layout), the
+        // others keep the original one. Batches never mix the two kinds.
+        let (slipstream_ticks, other_ticks): (Vec<_>, Vec<_>) = pool_ticks
+            .into_iter()
+            .partition(|(_, is_slipstream, _)| *is_slipstream);
+        for batch in plan_tick_data_batches(other_ticks) {
             let provider = provider.clone();
-            let calldata = std::mem::take(&mut group);
-
             futures.push(Box::pin(async move {
-                Ok::<(Vec<TickDataInfo>, Bytes), AMMError>((
-                    calldata.clone(),
-                    GetUniswapV3PoolTickDataBatchRequest::deploy_builder(provider, calldata)
+                let calldata = batch
+                    .iter()
+                    .map(|(pool, ticks)| TickDataInfo {
+                        pool: *pool,
+                        ticks: ticks.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let data = GetUniswapV3PoolTickDataBatchRequest::deploy_builder(provider, calldata)
+                    .call_raw()
+                    .block(block_number)
+                    .await?;
+                Ok::<(Vec<(Address, Vec<Signed<24, 1>>)>, Bytes), AMMError>((batch, data))
+            }));
+        }
+        for batch in plan_tick_data_batches(slipstream_ticks) {
+            let provider = provider.clone();
+            futures.push(Box::pin(async move {
+                let calldata = batch
+                    .iter()
+                    .map(
+                        |(pool, ticks)| GetSlipstreamPoolTickDataBatchRequest::TickDataInfo {
+                            pool: *pool,
+                            ticks: ticks.clone(),
+                        },
+                    )
+                    .collect::<Vec<_>>();
+                let data =
+                    GetSlipstreamPoolTickDataBatchRequest::deploy_builder(provider, calldata)
                         .call_raw()
                         .block(block_number)
-                        .await?,
-                ))
+                        .await?;
+                Ok::<(Vec<(Address, Vec<Signed<24, 1>>)>, Bytes), AMMError>((batch, data))
             }));
         }
 
@@ -1218,7 +1296,7 @@ impl UniswapV3Factory {
 
         while let Some(res) = futures.next().await {
             let (tick_info, return_data) = res?;
-            pool_progress.extend(tick_info.iter().map(|m| m.pool).collect_vec());
+            pool_progress.extend(tick_info.iter().map(|(pool, _)| *pool));
             pb.iter().for_each(|f| {
                 update_progress!(f, pool_progress.len() as u64);
             });
@@ -1228,13 +1306,13 @@ impl UniswapV3Factory {
                 )?;
 
             for (tick_bitmaps, tick_info) in return_data.iter().zip(tick_info.iter()) {
-                let pool = pool_set.get_mut(&tick_info.pool).unwrap();
+                let pool = pool_set.get_mut(&tick_info.0).unwrap();
 
                 let AMM::UniswapV3Pool(ref mut uv3_pool) = pool else {
                     unreachable!()
                 };
 
-                for (tick, tick_idx) in tick_bitmaps.iter().zip(tick_info.ticks.iter()) {
+                for (tick, tick_idx) in tick_bitmaps.iter().zip(tick_info.1.iter()) {
                     let info = Info {
                         liquidity_gross: tick.0,
                         liquidity_net: tick.1,
@@ -1255,6 +1333,33 @@ impl UniswapV3Factory {
         });
         Ok(())
     }
+}
+
+/// Groups `(pool, initialized ticks)` into `ticks()` batches of at most 60 ticks, a pool's
+/// ticks can span several batches.
+fn plan_tick_data_batches(
+    pool_ticks: Vec<(Address, bool, Vec<Signed<24, 1>>)>,
+) -> Vec<Vec<(Address, Vec<Signed<24, 1>>)>> {
+    let max_ticks = 60;
+    let mut batches = vec![];
+    let mut group_ticks = 0;
+    let mut group = vec![];
+    for (pool_address, _, mut ticks) in pool_ticks {
+        while !ticks.is_empty() {
+            let remaining_ticks = max_ticks - group_ticks;
+            let selected_ticks: Vec<_> = ticks.drain(0..remaining_ticks.min(ticks.len())).collect();
+            group_ticks += selected_ticks.len();
+            group.push((pool_address, selected_ticks));
+            if group_ticks >= max_ticks {
+                group_ticks = 0;
+                batches.push(std::mem::take(&mut group));
+            }
+        }
+    }
+    if !group.is_empty() {
+        batches.push(group);
+    }
+    batches
 }
 
 /// Splits the tick bitmap words of `pools` (address, tick spacing), every word from
@@ -1316,10 +1421,29 @@ impl AutomatedMarketMakerFactory for UniswapV3Factory {
     }
 
     fn pool_creation_event(&self) -> B256 {
-        IUniswapV3Factory::PoolCreated::SIGNATURE_HASH
+        if self.amm_type == AMMType::VeloSlipstream {
+            ICLFactory::PoolCreated::SIGNATURE_HASH
+        } else {
+            IUniswapV3Factory::PoolCreated::SIGNATURE_HASH
+        }
     }
 
     fn create_pool(&self, log: Log) -> Result<AMM, AMMError> {
+        if self.amm_type == AMMType::VeloSlipstream {
+            let event = ICLFactory::PoolCreated::decode_log(&log.inner)?;
+            return Ok(AMM::UniswapV3Pool(UniswapV3Pool {
+                address: event.pool,
+                token_a: event.token0.into(),
+                token_b: event.token1.into(),
+                // no fee in the event: filled by `sync_fee` in `sync_all_pools`
+                fee: 0,
+                tick_spacing: event.tickSpacing.unchecked_into(),
+                amm_type: self.amm_type,
+                swap_type: self.swap_type,
+                flash_type: self.flash_type,
+                ..Default::default()
+            }));
+        }
         let pool_created_event: alloy::primitives::Log<IUniswapV3Factory::PoolCreated> =
             IUniswapV3Factory::PoolCreated::decode_log(&log.inner)?;
 
@@ -1810,5 +1934,226 @@ mod test {
         assert_eq!(float_price_b, 2137.7716370372605);
 
         Ok(())
+    }
+
+    // ---- Velodrome Slipstream ----
+
+    fn slipstream_factory() -> UniswapV3Factory {
+        UniswapV3Factory::new(
+            address!("7660bf2adefc687c22906112ca323d60a00358cf"),
+            0,
+            1000,
+            AMMType::VeloSlipstream,
+            SwapType::V3,
+            FlashType::Normal,
+        )
+    }
+
+    fn slipstream_log(token0: Address, token1: Address, tick_spacing: u64, pool: Address) -> Log {
+        let word = |a: Address| B256::left_padding_from(a.as_slice());
+        Log {
+            inner: alloy::primitives::Log {
+                address: address!("7660bf2adefc687c22906112ca323d60a00358cf"),
+                data: alloy::primitives::LogData::new_unchecked(
+                    vec![
+                        ICLFactory::PoolCreated::SIGNATURE_HASH,
+                        word(token0),
+                        word(token1),
+                        B256::from(U256::from(tick_spacing)),
+                    ],
+                    pool.into_word().0.to_vec().into(),
+                ),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn slipstream_pool_created_topic() {
+        assert_eq!(
+            ICLFactory::PoolCreated::SIGNATURE_HASH,
+            alloy::primitives::b256!(
+                "ab0d57f0df537bb25e80245ef7748fa62353808c54d6e528a9dd20887aed9ac2"
+            )
+        );
+    }
+
+    #[test]
+    fn slipstream_pool_creation_event_follows_amm_type() {
+        let slipstream = slipstream_factory();
+        assert_eq!(
+            slipstream.pool_creation_event(),
+            ICLFactory::PoolCreated::SIGNATURE_HASH
+        );
+        for amm_type in [
+            AMMType::UniswapV3,
+            AMMType::PancakeV3,
+            AMMType::CleoV3,
+            AMMType::NotSupported,
+        ] {
+            let factory = UniswapV3Factory::new(
+                slipstream.address,
+                0,
+                1000,
+                amm_type,
+                SwapType::V3,
+                FlashType::Normal,
+            );
+            assert_eq!(
+                factory.pool_creation_event(),
+                IUniswapV3Factory::PoolCreated::SIGNATURE_HASH
+            );
+        }
+    }
+
+    #[test]
+    fn slipstream_create_pool_from_event() {
+        let token0 = address!("4200000000000000000000000000000000000006");
+        let token1 = address!("2d270e6886d130d724215a266106e6832161eaed");
+        let pool = address!("f3c750ea813ee9e71f801d68a668fcf9f980f5f4");
+        let amm = slipstream_factory()
+            .create_pool(slipstream_log(token0, token1, 50, pool))
+            .unwrap();
+        let AMM::UniswapV3Pool(p) = amm else {
+            panic!("expected a UniswapV3Pool");
+        };
+        assert_eq!(p.amm_type, AMMType::VeloSlipstream);
+        assert_eq!(p.swap_type, SwapType::V3);
+        assert_eq!(p.address, pool);
+        assert_eq!(p.token_a.address, token0);
+        assert_eq!(p.token_b.address, token1);
+        assert_eq!(p.tick_spacing, 50);
+        assert_eq!(p.fee, 0);
+    }
+
+    #[test]
+    fn slipstream_amm_type_code_is_27() {
+        assert_eq!(AMMType::VeloSlipstream as u8, 27);
+        assert_eq!(AMMType::MantleswapV2 as u8, 26);
+    }
+
+    #[test]
+    fn plan_tick_data_batches_splits_at_60_ticks() {
+        let ticks = |n: i32| -> Vec<Signed<24, 1>> {
+            (0..n)
+                .map(|i| Signed::<24, 1>::try_from(i).unwrap())
+                .collect()
+        };
+        let pool_a = Address::repeat_byte(1);
+        let pool_b = Address::repeat_byte(2);
+        let batches = plan_tick_data_batches(vec![
+            (pool_a, false, ticks(100)),
+            (pool_b, false, ticks(30)),
+        ]);
+        let sizes =
+            |b: &Vec<(Address, Vec<Signed<24, 1>>)>| b.iter().map(|(_, t)| t.len()).sum::<usize>();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches.iter().map(sizes).collect::<Vec<_>>(), [60, 60, 10]);
+        // pool_a spans the first two batches, pool_b the last two
+        assert_eq!(batches[0], vec![(pool_a, ticks(60))]);
+        assert_eq!(batches[1].len(), 2);
+        assert_eq!(batches[1][0].0, pool_a);
+        assert_eq!(batches[1][1].0, pool_b);
+        assert!(plan_tick_data_batches(vec![]).is_empty());
+    }
+
+    // Integration tests against Ink (`INK_RPC`), run with
+    // `INK_RPC=... cargo test -- --ignored slipstream`. They return early when INK_RPC is unset.
+
+    sol! {
+        #[sol(rpc)]
+        contract ISlipstreamPool {
+            function slot0() external view returns (
+                uint160 sqrtPriceX96,
+                int24 tick,
+                uint16 observationIndex,
+                uint16 observationCardinality,
+                uint16 observationCardinalityNext,
+                bool unlocked
+            );
+            function liquidity() external view returns (uint128);
+        }
+    }
+
+    fn ink_provider() -> Option<impl Provider + Clone> {
+        let url = std::env::var("INK_RPC").ok()?;
+        let client = ClientBuilder::default()
+            .layer(ThrottleLayer::new(50))
+            .layer(RetryBackoffLayer::new(5, 200, 330))
+            .http(url.parse().ok()?);
+        Some(ProviderBuilder::new().connect_client(client))
+    }
+
+    /// Syncs `pool` through `UniswapV3Factory::sync_all_pools` at `latest - 5` and checks it
+    /// against direct calls at the same block.
+    async fn check_slipstream_pool(pool: Address, expected_tick_spacing: i32) -> eyre::Result<()> {
+        let Some(provider) = ink_provider() else {
+            eprintln!("INK_RPC not set, skipping");
+            return Ok(());
+        };
+        let block = provider.get_block_number().await? - 5;
+        let block_id = BlockId::from(block);
+        let direct = IUniswapV3Pool::new(pool, provider.clone());
+        let state = ISlipstreamPool::new(pool, provider.clone());
+        let token0 = direct.token0().block(block_id).call().await?;
+        let token1 = direct.token1().block(block_id).call().await?;
+        let tick_spacing = direct.tickSpacing().block(block_id).call().await?.as_i32();
+        assert_eq!(tick_spacing, expected_tick_spacing);
+        let pool_fee = direct.fee().block(block_id).call().await?.to::<u32>();
+        let slot0 = state.slot0().block(block_id).call().await?;
+        let liquidity = state.liquidity().block(block_id).call().await?;
+
+        let unsynced = UniswapV3Pool {
+            address: pool,
+            token_a: token0.into(),
+            token_b: token1.into(),
+            tick_spacing,
+            amm_type: AMMType::VeloSlipstream,
+            swap_type: SwapType::V3,
+            flash_type: FlashType::Normal,
+            ..Default::default()
+        };
+        let synced =
+            UniswapV3Factory::sync_all_pools(vec![unsynced.into()], block_id, provider, None)
+                .await?;
+        assert_eq!(synced.len(), 1);
+        let AMM::UniswapV3Pool(p) = &synced[0] else {
+            panic!("expected a UniswapV3Pool");
+        };
+
+        assert!(p.fee > 0, "fee not synced");
+        assert_eq!(p.fee, pool_fee);
+        assert_eq!(p.tick_spacing, expected_tick_spacing);
+        assert_eq!(p.liquidity, liquidity);
+        assert_eq!(p.sqrt_price, U256::from(slot0.sqrtPriceX96));
+        assert_eq!(p.tick, slot0.tick.as_i32());
+        assert!(
+            p.ticks.values().any(|t| t.liquidity_gross > 0),
+            "no tick with liquidity_gross > 0"
+        );
+        let active: i128 = p
+            .ticks
+            .iter()
+            .filter(|(tick, _)| **tick <= p.tick)
+            .map(|(_, info)| info.liquidity_net)
+            .sum();
+        assert_eq!(
+            active,
+            i128::try_from(p.liquidity)?,
+            "sum of liquidity_net of ticks <= current tick must equal liquidity()"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn slipstream_sync_new_factory_pool() -> eyre::Result<()> {
+        check_slipstream_pool(address!("f3c750ea813ee9e71f801d68a668fcf9f980f5f4"), 50).await
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn slipstream_sync_old_factory_pool() -> eyre::Result<()> {
+        check_slipstream_pool(address!("31826a86cd62c6fa12a0a8441ec4c8bcfee8a453"), 1).await
     }
 }

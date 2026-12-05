@@ -183,6 +183,7 @@ where
             f.swap_type,
             f.flash_type,
         )
+        .with_allowed_hooks(f.allowed_hooks.clone())
         .into(),
     };
 

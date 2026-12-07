@@ -5,6 +5,7 @@ contract GetTokenDecimalsBatchRequest {
     struct Info {
         uint8 decimals;
         string symbol;
+        bool ok;
     }
 
     constructor(address[] memory tokens) {
@@ -25,11 +26,12 @@ contract GetTokenDecimalsBatchRequest {
                 if (tokenDecimalsData.length == 32) {
                     (tokenDecimals) = abi.decode(tokenDecimalsData, (uint256));
 
-                    if (tokenDecimals == 0 || tokenDecimals > 255) {
+                    if (tokenDecimals > 255) {
                         continue;
                     } else {
                         info[i].symbol = abi.decode(tokenSymbolData, (string));
                         info[i].decimals = uint8(tokenDecimals);
+                        info[i].ok = true;
                     }
                 } else {
                     continue;

@@ -924,13 +924,15 @@ impl UniswapV3Factory {
     {
         UniswapV3Factory::sync_fee(&mut pools, block_number, provider.clone()).await;
         UniswapV3Factory::sync_slot_0(&mut pools, block_number, provider.clone(), pb).await?;
-        UniswapV3Factory::sync_token_decimals(&mut pools, provider.clone(), pb).await?;
+        let token_decimals =
+            UniswapV3Factory::sync_token_decimals(&mut pools, provider.clone(), pb).await?;
 
         pools = pools
             .par_drain(..)
             .filter(|pool| match pool {
                 AMM::UniswapV3Pool(uv3_pool) => {
-                    uv3_pool.token_a.decimals > 0 && uv3_pool.token_b.decimals > 0
+                    token_decimals.contains_key(&uv3_pool.token_a.address)
+                        && token_decimals.contains_key(&uv3_pool.token_b.address)
                 }
                 _ => true,
             })
@@ -1009,7 +1011,7 @@ impl UniswapV3Factory {
         pools: &mut [AMM],
         provider: P,
         _pb: Option<&ProgressBar>,
-    ) -> Result<(), BatchContractError>
+    ) -> Result<HashMap<Address, (u8, String)>, BatchContractError>
     where
         N: Network,
         P: Provider<N> + Clone,
@@ -1040,7 +1042,7 @@ impl UniswapV3Factory {
             }
         }
 
-        Ok(())
+        Ok(token_decimals)
     }
 
     async fn sync_slot_0<N, P>(

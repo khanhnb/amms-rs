@@ -373,7 +373,9 @@ impl UniswapV4Factory {
             }
         }
         pools.retain(|pool| match pool {
-            AMM::UniswapV4Pool(p) => p.token_a.decimals > 0 && p.token_b.decimals > 0,
+            AMM::UniswapV4Pool(p) => {
+                info.contains_key(&p.token_a.address) && info.contains_key(&p.token_b.address)
+            }
             _ => true,
         });
         Ok(pools)

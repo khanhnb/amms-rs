@@ -126,8 +126,8 @@ where
             GetTokenDecimalsBatchRequest::deploy_builder(provider.clone(), group.to_vec());
         futures.push(async move {
             let res = deployer.call_raw().block(BlockId::latest()).await?;
-            let return_data = <Vec<(u32, String)> as SolValue>::abi_decode(&res)?;
-            Ok::<(Vec<Address>, Vec<(u32, String)>), BatchContractError>((
+            let return_data = <Vec<(u32, String, bool)> as SolValue>::abi_decode(&res)?;
+            Ok::<(Vec<Address>, Vec<(u32, String, bool)>), BatchContractError>((
                 group.to_vec(),
                 return_data,
             ))
@@ -138,8 +138,41 @@ where
     while let Some(res) = futures.next().await {
         let (group, return_data) = res?;
         for (pool_data, pool_address) in return_data.iter().zip(group.iter()) {
-            token_decimals.insert(*pool_address, (pool_data.0 as u8, pool_data.1.clone()));
+            if pool_data.2 {
+                token_decimals.insert(*pool_address, (pool_data.0 as u8, pool_data.1.clone()));
+            }
         }
     }
     Ok(token_decimals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::{primitives::address, providers::ProviderBuilder};
+
+    #[test]
+    #[ignore = "requires World Chain RPC"]
+    fn get_token_decimals_accepts_zero_decimal_tokens() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let rpc = std::env::var("WORLD_RPC")
+                .unwrap_or_else(|_| "https://worldchain-mainnet.g.alchemy.com/public".to_string());
+            let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+
+            let clpc = address!("0x4bdc50829003cc017443bf9bfb3ac82f3f0c4ad4");
+            let usdc = address!("0x79a02482a880bce3f13e09da970dc34db4cd24d1");
+            let weth = address!("0x4200000000000000000000000000000000000006");
+            let no_code = address!("0x000000000000000000000000000000000000dead");
+
+            let info = get_token_decimals(vec![clpc, usdc, weth, no_code], provider)
+                .await
+                .unwrap();
+
+            assert_eq!(info.get(&clpc), Some(&(0, "CLPC".to_string())));
+            assert_eq!(info.get(&usdc), Some(&(6, "USDC".to_string())));
+            assert_eq!(info.get(&weth), Some(&(18, "WETH".to_string())));
+            assert_eq!(info.get(&no_code), None);
+        });
+    }
 }

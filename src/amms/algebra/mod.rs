@@ -235,7 +235,9 @@ impl AlgebraFactory {
             }
         }
         pools.retain(|pool| match pool {
-            AMM::AlgebraPool(p) => p.token_a.decimals > 0 && p.token_b.decimals > 0,
+            AMM::AlgebraPool(p) => {
+                info.contains_key(&p.token_a.address) && info.contains_key(&p.token_b.address)
+            }
             _ => true,
         });
         Ok(pools)

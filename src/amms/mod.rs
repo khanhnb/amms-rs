@@ -117,7 +117,9 @@ where
     N: Network,
     P: Provider<N> + Clone + Clone,
 {
-    let step = 128;
+    // the batch contract returns its data as created code, capped at 24,576 bytes (EIP-170):
+    // ~192 bytes per token with a short symbol, so 128 tokens (24,640 bytes) overflow
+    let step = 64;
 
     let mut futures = FuturesUnordered::new();
     tokens.chunks(step).for_each(|group| {
@@ -173,6 +175,31 @@ mod tests {
             assert_eq!(info.get(&usdc), Some(&(6, "USDC".to_string())));
             assert_eq!(info.get(&weth), Some(&(18, "WETH".to_string())));
             assert_eq!(info.get(&no_code), None);
+        });
+    }
+
+    /// The batch contract returns its data as the created contract's code, capped at 24,576
+    /// bytes (EIP-170, `CreateContractSizeLimit`): a full chunk must stay under it.
+    #[test]
+    #[ignore = "requires World Chain RPC"]
+    fn get_token_decimals_full_chunks_fit_code_size_limit() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let rpc = std::env::var("WORLD_RPC")
+                .unwrap_or_else(|_| "https://worldchain-mainnet.g.alchemy.com/public".to_string());
+            let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+
+            let clpc = address!("0x4bdc50829003cc017443bf9bfb3ac82f3f0c4ad4");
+            let usdc = address!("0x79a02482a880bce3f13e09da970dc34db4cd24d1");
+            let weth = address!("0x4200000000000000000000000000000000000006");
+            // duplicates are fine: each entry is encoded on its own, so the size is the same
+            let tokens: Vec<Address> = [clpc, usdc, weth].into_iter().cycle().take(300).collect();
+
+            let info = get_token_decimals(tokens, provider).await.unwrap();
+
+            assert_eq!(info.get(&clpc), Some(&(0, "CLPC".to_string())));
+            assert_eq!(info.get(&usdc), Some(&(6, "USDC".to_string())));
+            assert_eq!(info.get(&weth), Some(&(18, "WETH".to_string())));
         });
     }
 }

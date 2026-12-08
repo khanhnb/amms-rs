@@ -672,6 +672,54 @@ mod tests {
         assert_eq!(back.allowed_hooks, vec![AEGIS_HOOK]);
     }
 
+    #[test]
+    fn two_factories_keep_distinct_pool_managers_and_hooks() {
+        let pm1 = address!("360e68faccca8ca495c1b759fd9eee466db9fb32");
+        let pm2 = address!("6e4723a612831afb9f5b2a5ae22723c37aab9560");
+        let hook1 = AEGIS_HOOK;
+        let hook2 = address!("2f449fa3f078960313749bc45ffcde0987f790cc");
+        let f1 = UniswapV4Factory::new(
+            pm1,
+            0,
+            100,
+            WETH,
+            AMMType::UniswapV4,
+            SwapType::V4,
+            FlashType::Normal,
+        )
+        .with_allowed_hooks(vec![hook1]);
+        let f2 = UniswapV4Factory::new(
+            pm2,
+            0,
+            100,
+            WETH,
+            AMMType::UniswapV4,
+            SwapType::V4,
+            FlashType::Normal,
+        )
+        .with_allowed_hooks(vec![hook2]);
+
+        let log_h1 = init_log(WETH, USDC, DYNAMIC_FEE_FLAG, 1, hook1);
+        let log_h2 = init_log(WETH, USDC, DYNAMIC_FEE_FLAG, 1, hook2);
+        let log_plain = init_log(Address::ZERO, USDC, 500, 10, Address::ZERO);
+
+        let p1 = f1.pool_from_log(&log_h1).unwrap().expect("pm1 accepts h1");
+        assert_eq!(p1.pool_manager, pm1);
+        assert_eq!(p1.hooks, hook1);
+        assert!(f1.pool_from_log(&log_h2).unwrap().is_none());
+
+        let p2 = f2.pool_from_log(&log_h2).unwrap().expect("pm2 accepts h2");
+        assert_eq!(p2.pool_manager, pm2);
+        assert_eq!(p2.hooks, hook2);
+        assert!(f2.pool_from_log(&log_h1).unwrap().is_none());
+
+        let plain1 = f1.pool_from_log(&log_plain).unwrap().expect("pm1 plain");
+        let plain2 = f2.pool_from_log(&log_plain).unwrap().expect("pm2 plain");
+        assert_eq!(plain1.pool_manager, pm1);
+        assert_eq!(plain2.pool_manager, pm2);
+        assert_ne!(plain1.pool_manager, plain2.pool_manager);
+    }
+
     /// Needs `INK_RPC`: `INK_RPC=... cargo test -- --ignored v4_hook_allowlist`. Returns early
     /// when it is unset.
     #[tokio::test]

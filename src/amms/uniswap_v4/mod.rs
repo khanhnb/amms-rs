@@ -34,7 +34,7 @@ use crate::finish_progress;
 use alloy::{
     eips::BlockId,
     network::Network,
-    primitives::{keccak256, Address, B256, U256},
+    primitives::{address, keccak256, Address, B256, U256},
     providers::Provider,
     rpc::types::{Filter, FilterSet, Log},
     sol,
@@ -149,6 +149,30 @@ impl UniswapV4Pool {
         let fee = U256::from(fee);
         let tick_spacing = alloy::primitives::I256::try_from(tick_spacing).unwrap_or_default();
         keccak256((currency0, currency1, fee, tick_spacing, hooks).abi_encode())
+    }
+}
+
+/// Primary PoolManagers whose synthetic pool addresses keep the legacy `Address::from_word(id)`
+/// scheme so existing checkpoints and `filtered.json` files stay unchanged (World Chain & Ink PM1).
+pub const PRIMARY_POOL_MANAGERS: [Address; 2] = [
+    address!("b1860D529182ac3BC1F51Fa2ABd56662b7D13f33"), // World Chain PM1
+    address!("360E68faCcca8cA495c1B759Fd9EEe466db9FB32"), // Ink PM1
+];
+
+/// Synthetic 20-byte pool address for a V4 pool `(pool_manager, pool_id)`.
+///
+/// Primary PoolManagers (World Chain / Ink PM1) keep the low 20 bytes of `pool_id` for backwards
+/// compatibility with existing checkpoints and `filtered.json`. Any other PoolManager (e.g. Ink
+/// PM2) hashes `pool_manager (20 bytes) ++ pool_id (32 bytes)` with `keccak256` and takes the
+/// low 20 bytes so two pools with the same `PoolKey` on different PoolManagers never collide.
+pub fn v4_pool_address(pool_manager: Address, pool_id: B256) -> Address {
+    if PRIMARY_POOL_MANAGERS.contains(&pool_manager) {
+        Address::from_word(pool_id)
+    } else {
+        let mut buf = [0u8; 52];
+        buf[..20].copy_from_slice(pool_manager.as_slice());
+        buf[20..].copy_from_slice(pool_id.as_slice());
+        Address::from_word(keccak256(buf))
     }
 }
 
@@ -298,7 +322,7 @@ impl UniswapV4Factory {
         }
         let id = event.id;
         Ok(Some(UniswapV4Pool {
-            address: UniswapV4Pool::address_from_id(id),
+            address: v4_pool_address(self.address, id),
             pool_id: id,
             pool_manager: self.address,
             token_a: token0.into(),
@@ -421,7 +445,7 @@ impl AutomatedMarketMakerFactory for UniswapV4Factory {
         match self.pool_from_log(&log)? {
             Some(pool) => Ok(AMM::UniswapV4Pool(pool)),
             None => Ok(AMM::UniswapV4Pool(UniswapV4Pool {
-                address: UniswapV4Pool::address_from_id(event.id),
+                address: v4_pool_address(self.address, event.id),
                 pool_id: event.id,
                 pool_manager: self.address,
                 token_a: event.currency0.into(),
@@ -717,7 +741,10 @@ mod tests {
         let plain2 = f2.pool_from_log(&log_plain).unwrap().expect("pm2 plain");
         assert_eq!(plain1.pool_manager, pm1);
         assert_eq!(plain2.pool_manager, pm2);
-        assert_ne!(plain1.pool_manager, plain2.pool_manager);
+        assert_eq!(plain1.pool_id, plain2.pool_id);
+        assert_eq!(plain1.address, Address::from_word(plain1.pool_id));
+        assert_eq!(plain2.address, v4_pool_address(pm2, plain2.pool_id));
+        assert_ne!(plain1.address, plain2.address);
     }
 
     /// Needs `INK_RPC`: `INK_RPC=... cargo test -- --ignored v4_hook_allowlist`. Returns early

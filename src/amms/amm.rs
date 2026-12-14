@@ -54,6 +54,8 @@ pub enum AMMType {
     MantleswapV2 = 26,
     // Velodrome / Aerodrome Slipstream (CL) pools; Ink. Pool struct = UniswapV3Pool.
     VeloSlipstream = 27,
+    // Velodrome V2 / Aerodrome classic volatile pools; Ink. Pool struct = UniswapV2Pool.
+    VeloV2 = 28,
     #[default]
     NotSupported = 100,
 }

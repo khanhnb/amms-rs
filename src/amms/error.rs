@@ -19,6 +19,10 @@ pub enum AMMError {
     #[error(transparent)]
     SolTypesError(#[from] alloy::sol_types::Error),
     #[error(transparent)]
+    MulticallError(#[from] alloy::providers::MulticallError),
+    #[error("Unsupported pool {0}")]
+    UnsupportedPool(alloy::primitives::Address),
+    #[error(transparent)]
     UniswapV2Error(#[from] UniswapV2Error),
     #[error(transparent)]
     UniswapV3Error(#[from] UniswapV3Error),

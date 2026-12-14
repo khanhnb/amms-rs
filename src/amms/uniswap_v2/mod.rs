@@ -13,7 +13,10 @@ use super::{
 };
 
 use crate::{
-    amms::amm::{AMMType, FlashType, SwapType},
+    amms::{
+        amm::{AMMType, FlashType, SwapType},
+        velo_v2::{IVeloV2Pool, VELO_V2_SYNC},
+    },
     finish_progress, update_progress,
 };
 use alloy::{
@@ -101,16 +104,27 @@ impl AutomatedMarketMaker for UniswapV2Pool {
     }
 
     fn sync_events(&self) -> Vec<B256> {
+        if self.amm_type == AMMType::VeloV2 {
+            return vec![VELO_V2_SYNC];
+        }
         vec![IUniswapV2Pair::Sync::SIGNATURE_HASH]
     }
 
     fn sync(&mut self, log: &Log) -> Result<(), AMMError> {
-        let sync_event = IUniswapV2Pair::Sync::decode_log(&log.inner)?;
-
-        let (reserve_0, reserve_1) = (
-            sync_event.reserve0.to::<u128>(),
-            sync_event.reserve1.to::<u128>(),
-        );
+        // Velodrome V2: `Sync(uint256,uint256)`, the reserves fit u128 as in Uniswap V2
+        let (reserve_0, reserve_1) = if self.amm_type == AMMType::VeloV2 {
+            let sync_event = IVeloV2Pool::Sync::decode_log(&log.inner)?;
+            (
+                sync_event.reserve0.saturating_to::<u128>(),
+                sync_event.reserve1.saturating_to::<u128>(),
+            )
+        } else {
+            let sync_event = IUniswapV2Pair::Sync::decode_log(&log.inner)?;
+            (
+                sync_event.reserve0.to::<u128>(),
+                sync_event.reserve1.to::<u128>(),
+            )
+        };
 
         info!(
             target = "amm::uniswap_v2::sync",

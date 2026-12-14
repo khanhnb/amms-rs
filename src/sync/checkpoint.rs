@@ -9,6 +9,7 @@ use crate::amms::{
     uniswap_v2::UniswapV2Factory,
     uniswap_v3::UniswapV3Factory,
     uniswap_v4::UniswapV4Factory,
+    velo_v2::VeloV2Factory,
 };
 use alloy::{
     primitives::Address,
@@ -185,6 +186,9 @@ where
         )
         .with_allowed_hooks(f.allowed_hooks.clone())
         .into(),
+        Factory::VeloV2Factory(f) => {
+            VeloV2Factory::new(f.address, f.fee, from_block, f.swap_type, f.flash_type).into()
+        }
     };
 
     let amms = factory.discover(to_block.into(), provider, pb).await?;

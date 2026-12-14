@@ -9,6 +9,7 @@ use crate::amms::amm::{AMMType, FlashType, SwapType};
 use crate::amms::cleo_v2::CleoV2Factory;
 use crate::amms::moe_v2_2::MoeV22Factory;
 use crate::amms::uniswap_v4::UniswapV4Factory;
+use crate::amms::velo_v2::VeloV2Factory;
 use alloy::{
     eips::BlockId,
     network::Network,
@@ -177,7 +178,8 @@ factory!(
     CleoV2Factory,
     MoeV22Factory,
     AlgebraFactory,
-    UniswapV4Factory
+    UniswapV4Factory,
+    VeloV2Factory
 );
 
 #[derive(Default)]
